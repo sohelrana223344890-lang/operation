@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import secrets
+import sqlite3
 import tempfile
 import time
 from contextlib import closing
@@ -10,13 +11,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import F
+from aiogram.dispatcher.middlewares.base import BaseMiddleware
+from aiogram.exceptions import TelegramAPIError
+from aiogram.methods import DeleteMessage
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (BufferedInputFile, CallbackQuery, FSInputFile,
-                           InlineKeyboardButton, InlineKeyboardMarkup)
+                           InlineKeyboardButton, InlineKeyboardMarkup, Message)
 
 from app import ai_chat, events, routing, sitebook, wa_bridge
 from app.database import (BANGLADESH_TIMEZONE, connect, get_employee, get_live_employees,
+                          get_employee_chat_history, get_employee_chat_message_ids,
                           get_office_location, get_user_language,
+                          record_employee_chat_history,
                           register_admin_notification_chat)
 from app.keyboards import (
     employee_admin_keyboard,
@@ -41,14 +47,42 @@ class Op(StatesGroup):
     ai = State()
 
 
+class EmployeeHistoryMiddleware(BaseMiddleware):
+    def __init__(self, employee_ids: dict[int, str]):
+        self.employee_ids = employee_ids
+
+    async def __call__(self, handler, event, data):
+        if isinstance(event, Message) and event.chat.type == "private" and event.from_user:
+            employee_id = self.employee_ids.get(event.from_user.id)
+            state = data.get("state")
+            state_name = await state.get_state() if state else None
+            if employee_id and state_name not in {Op.password.state, Op.master_password.state}:
+                content = event.text or event.caption or f"[{event.content_type}]"
+                try:
+                    record_employee_chat_history(
+                        employee_id,
+                        event.chat.id,
+                        event.message_id,
+                        "input",
+                        content,
+                    )
+                except sqlite3.Error:
+                    logging.exception("Could not store employee chat input.")
+        return await handler(event, data)
+
+
 def employee_menu():
+    return keyboard(("📍 সাইট সার্চ", "🧾 History"), ("🚪 Logout",))
+
+
+def new_user_menu():
     return keyboard(("📍 সাইট সার্চ",), ("🚪 Logout",))
 
 
 def admin_menu():
     return keyboard(("📍 সাইট",), ("📊 Monitor",),
                     ("🛠 ON-CALL", "🔐 Master Admin"), ("👷 Employee",),
-                    ("🤖 AI Chat", "🚪 Logout"))
+                    ("🤖 AI Chat",), ("🧾 History", "🚪 Logout"))
 
 
 ADD_STEPS = (("code", "সাইট কোড লিখুন (যেমন CTG_X0077):"), ("name", "জায়গার নাম (না থাকলে -):"),
@@ -62,7 +96,7 @@ WA_ONLY = {"📋 TT Tracker", "📋 আজকের TT", "🔍 সাইট ক�
 WA_COMMANDS = {"tt", "ttsite", "ttstatus", "ttexport", "ttdownload", "ttmanual"}
 MENU_TEXT = WA_ONLY | {
     "🤖 AI Chat", "📍 সাইট", "📍 সাইট সার্চ", "🗝 চাবি", "📊 Monitor", "📥 Site Database ডাউনলোড", "🚪 Logout",
-    "⬅️ Back", "🏠 Home", "🛠 ON-CALL", "🛠 Normal Admin", "🔐 Master Admin", "👷 Employee",
+    "🧾 History", "⬅️ Back", "🏠 Home", "🛠 ON-CALL", "🛠 Normal Admin", "🔐 Master Admin", "👷 Employee",
     "👥 Employee তালিকা",
     "📋 Attendance", "👑 Admin", "👷 Employee", "📱 WhatsApp Connect", "📶 WhatsApp Status",
     "⛔ WhatsApp বন্ধ", "📊 Excel আপলোড", "➕ সাইট কোড যোগ", "✏️ সাইট কোড এডিট", "🗑 সাইট delete", "➕ চাবি যোগ",
@@ -174,7 +208,7 @@ def monitor_keyboard():
          InlineKeyboardButton(text="🏠 Home", callback_data="home")]])
 
 
-def register(dp, bot, settings, roles, stacks, cleanup) -> None:
+def register(dp, bot, settings, roles, stacks, cleanup, employee_ids) -> None:
     sessions: dict[int, str] = {}
     failures: dict[int, list[float]] = {}
     monitors: dict[int, asyncio.Task] = {}
@@ -184,7 +218,9 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
                    " employee_id TEXT, roles TEXT)")
         for row in db.execute("SELECT * FROM sessions"):
             sessions[row["user_id"]] = row["employee_id"]
+            employee_ids[row["user_id"]] = row["employee_id"]
             roles[row["user_id"]] = set(row["roles"].split(","))
+    dp.message.outer_middleware(EmployeeHistoryMiddleware(employee_ids))
 
     def persist(uid):
         with closing(connect()) as db, db:
@@ -193,7 +229,9 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
 
     def drop(uid):
         sessions.pop(uid, None)
+        employee_ids.pop(uid, None)
         roles.pop(uid, None)
+        stacks.pop(uid, None)
         stop_monitor(uid)
         with closing(connect()) as db, db:
             db.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
@@ -208,6 +246,8 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
         employee_id = sessions.get(uid)
         if not employee_id:
             return False
+        if "new" in roles.get(uid, set()):
+            return employee_id == f"NEW-{uid}"
         if employee_id.lower() not in bootstrap and get_employee(employee_id) is None:
             drop(uid)  # বাদ দেওয়া employee-র session সাথে সাথে বাতিল
             return False
@@ -215,6 +255,9 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
 
     def is_admin(uid):
         return "admin" in roles.get(uid, set())
+
+    def is_new_user(uid):
+        return "new" in roles.get(uid, set())
 
     def is_master(uid):
         return "master_admin" in roles.get(uid, set())
@@ -229,7 +272,14 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
         await state.clear()
         stop_monitor(uid)
         stacks[uid] = ["home"]
-        await message.answer("🏠 Home", reply_markup=admin_menu() if is_admin(uid) else employee_menu())
+        menu = (
+            admin_menu()
+            if is_admin(uid)
+            else new_user_menu()
+            if is_new_user(uid)
+            else employee_menu()
+        )
+        await message.answer("🏠 Home", reply_markup=menu)
 
     async def need_master(message, state):
         await state.clear()
@@ -248,7 +298,23 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
 
     @on(lambda m: command_of(m) == "logout" or m.text == "🚪 Logout")
     async def logout(message, state):
-        drop(message.from_user.id)
+        uid = message.from_user.id
+        employee_id = sessions.get(uid)
+        message_ids = (
+            get_employee_chat_message_ids(employee_id, message.chat.id)
+            if employee_id else []
+        )
+        drop(uid)
+        for message_id in message_ids:
+            try:
+                await bot(DeleteMessage(chat_id=message.chat.id, message_id=message_id))
+            except TelegramAPIError:
+                logging.warning(
+                    "Could not clear chat history message %s for employee %s.",
+                    message_id,
+                    employee_id,
+                    exc_info=True,
+                )
         await message.answer("🚪 Logout হইছে।")
         await ask_id(message, state)
 
@@ -266,6 +332,15 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
 
     @on(Op.emp_id)
     async def receive_id(message, state):
+        uid = message.from_user.id
+        if command_of(message) == "new":
+            sessions[uid] = f"NEW-{uid}"
+            employee_ids[uid] = sessions[uid]
+            roles[uid] = {"new"}
+            persist(uid)
+            await message.answer("✅ New-user login. শুধু Site Search ব্যবহার করতে পারবেন।")
+            await home(message, state, uid)
+            return
         value = (message.text or "").strip()
         employee = get_employee(value) if value else None
         if employee is None and value.lower() not in bootstrap:
@@ -300,6 +375,7 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
             await message.answer("❌ পাসওয়ার্ড মেলেনি। আবার লিখুন:")
             return
         sessions[uid] = (await state.get_data())["employee_id"]
+        employee_ids[uid] = sessions[uid]
         roles[uid] = granted
         persist(uid)
         if "admin" in granted:
@@ -313,6 +389,33 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
     @on(pressed("🏠 Home", "👑 Admin", "👷 Employee", commands=("home", "admin", "employee")))
     async def go_home(message, state):
         await home(message, state)
+
+    @on(pressed("🧾 History", commands=("history", "myhistory")))
+    async def show_employee_history(message, state):
+        uid = message.from_user.id
+        if not logged_in(uid):
+            return await ask_id(message, state)
+        if is_new_user(uid):
+            return await message.answer("⛔ New-user login-এ শুধু Site Search ব্যবহার করা যাবে।")
+        employee_id = sessions[uid]
+        page_text = (message.text or "").split(maxsplit=1)
+        try:
+            page = int(page_text[1]) if len(page_text) > 1 else 1
+        except ValueError:
+            return await message.answer("History page number দিন, যেমন /history 2")
+        if page < 1:
+            return await message.answer("History page 1 বা তার বেশি হতে হবে।")
+        records = get_employee_chat_history(employee_id, limit=20, offset=(page - 1) * 20)
+        if not records:
+            return await message.answer("এই Employee ID-র history এই page-এ নেই।")
+        lines = [
+            f"{record['created_at']} · "
+            f"{'আপনি' if record['direction'] == 'input' else 'Bot'}: {record['content']}"
+            for record in reversed(records)
+        ]
+        body = f"🧾 আপনার History · {employee_id} · Page {page}\n\n" + "\n".join(lines)
+        for start in range(0, len(body), 3900):
+            await message.answer(body[start:start + 3900])
 
     @on(pressed("⬅️ Back", commands=("back",)))
     async def go_back(message, state):
@@ -354,6 +457,10 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
     @on(pressed("📍 সাইট", "📍 সাইট সার্চ", commands=("site", "find")))
     async def site_button(message, state):
         is_find = command_of(message) == "find"
+        if is_find and is_new_user(message.from_user.id):
+            return await message.answer(
+                "⛔ New-user login-এ শুধু Site Search ব্যবহার করা যাবে।"
+            )
         await start_search(message, state, "site")
         await state.update_data(find_table=is_find)
         if command_of(message) and len(message.text.split(maxsplit=1)) > 1:
@@ -373,7 +480,16 @@ def register(dp, bot, settings, roles, stacks, cleanup) -> None:
     @on(lambda m: not is_admin(m.from_user.id))
     async def employee_only_search(message, state):
         await state.clear()
-        await message.answer("⛔ Employee শুধু সাইট সার্চ করতে পারবেন।", reply_markup=employee_menu())
+        if is_new_user(message.from_user.id):
+            await message.answer(
+                "⛔ New-user login-এ শুধু Site Search ব্যবহার করা যাবে।",
+                reply_markup=new_user_menu(),
+            )
+        else:
+            await message.answer(
+                "⛔ Employee শুধু সাইট সার্চ করতে পারবেন।",
+                reply_markup=employee_menu(),
+            )
 
     @on(pressed("🗝 চাবি", commands=("key",)))
     async def key_button(message, state):

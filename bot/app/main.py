@@ -19,7 +19,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.methods import DeleteMessage, EditMessageText, SendMessage, SendPhoto
+from aiogram.methods import DeleteMessage, EditMessageText, SendDocument, SendMessage, SendPhoto
 from aiogram.types import (
     BufferedInputFile,
     BotCommand,
@@ -63,6 +63,7 @@ from app.database import (
     record_attendance,
     create_manual_tt,
     register_admin_notification_chat,
+    record_employee_chat_history,
     save_manual_site_key,
     save_site,
     set_employee_photo,
@@ -246,6 +247,10 @@ def format_attendance_time(value: str) -> str:
 
 
 class BotMessageMiddleware(BaseRequestMiddleware):
+    def __init__(self, employee_ids=None, decorate=True):
+        self.employee_ids = employee_ids if employee_ids is not None else {}
+        self.decorate = decorate
+
     @staticmethod
     def _with_navigation(markup):
         back_home = [
@@ -284,7 +289,8 @@ class BotMessageMiddleware(BaseRequestMiddleware):
 
     async def __call__(self, make_request, bot, method):
         if (
-            isinstance(method, (SendMessage, SendPhoto))
+            self.decorate
+            and isinstance(method, (SendMessage, SendPhoto))
             and isinstance(method.chat_id, int)
             and method.chat_id > 0
         ):
@@ -292,14 +298,36 @@ class BotMessageMiddleware(BaseRequestMiddleware):
                 update={"reply_markup": self._with_navigation(method.reply_markup)}
             )
         if (
-            isinstance(method, SendMessage)
+            self.decorate
+            and isinstance(method, SendMessage)
             and isinstance(method.chat_id, int)
             and method.chat_id > 0
         ):
             method = method.model_copy(
                 update={"text": decorate_bot_text(method.text)}
             )
-        return await make_request(bot, method)
+        response = await make_request(bot, method)
+        chat_id = getattr(method, "chat_id", None)
+        employee_id = self.employee_ids.get(chat_id) if isinstance(chat_id, int) else None
+        if employee_id and isinstance(chat_id, int) and chat_id > 0:
+            if isinstance(method, SendMessage):
+                content, message_id = method.text, getattr(response, "message_id", None)
+            elif isinstance(method, SendPhoto):
+                content, message_id = method.caption or "[Photo]", getattr(response, "message_id", None)
+            elif isinstance(method, SendDocument):
+                content, message_id = method.caption or "[File]", getattr(response, "message_id", None)
+            elif isinstance(method, EditMessageText):
+                content, message_id = method.text, method.message_id
+            else:
+                content, message_id = "", None
+            if content and isinstance(message_id, int):
+                try:
+                    record_employee_chat_history(
+                        employee_id, chat_id, message_id, "output", content
+                    )
+                except sqlite3.Error:
+                    logging.exception("Could not store employee chat output.")
+        return response
 
 class PasswordMessageCleanup:
     async def _delete_message(self, bot: Bot, chat_id: int, message_id: int) -> None:
@@ -330,15 +358,20 @@ async def main() -> None:
     dispatcher = Dispatcher()
     password_cleanup = PasswordMessageCleanup()
     bot.session.middleware(LocalizationRequestMiddleware())
-    bot.session.middleware(BotMessageMiddleware())
+    employee_ids: dict[int, str] = {}
+    bot.session.middleware(BotMessageMiddleware(employee_ids))
     status_bot.session.middleware(LocalizationRequestMiddleware())
+    status_bot.session.middleware(BotMessageMiddleware(employee_ids, decorate=False))
     dispatcher.message.outer_middleware(LocalizedButtonInputMiddleware())
     authenticated_roles: dict[int, set[str]] = {}
     menu_stacks: dict[int, list[str]] = {}
     tt_status_tasks: dict[int, asyncio.Task] = {}
     tt_status_messages: dict[int, tuple[int, int]] = {}
 
-    register_operation(dispatcher, bot, settings, authenticated_roles, menu_stacks, password_cleanup)
+    register_operation(
+        dispatcher, bot, settings, authenticated_roles, menu_stacks, password_cleanup,
+        employee_ids,
+    )
 
     menu_details = {
         "home": ("OPERATION — Home", home_keyboard),

@@ -105,6 +105,30 @@ def initialize_database() -> None:
                 )
             );
 
+            CREATE TABLE IF NOT EXISTS sessions (
+                user_id INTEGER PRIMARY KEY,
+                employee_id TEXT,
+                roles TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS employee_chat_history (
+                history_id INTEGER PRIMARY KEY,
+                employee_id TEXT NOT NULL COLLATE NOCASE,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                direction TEXT NOT NULL CHECK (direction IN ('input', 'output')),
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                )
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_employee_chat_history_owner
+                ON employee_chat_history(employee_id, history_id);
+
+            CREATE INDEX IF NOT EXISTS idx_employee_chat_history_chat
+                ON employee_chat_history(employee_id, chat_id, message_id);
+
             CREATE TABLE IF NOT EXISTS admin_notification_chats (
                 telegram_user_id INTEGER PRIMARY KEY,
                 chat_id INTEGER NOT NULL UNIQUE,
@@ -336,6 +360,69 @@ def initialize_database() -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_tt_dedupe_key "
             "ON tt_records(dedupe_key) WHERE dedupe_key IS NOT NULL"
         )
+
+
+def record_employee_chat_history(
+    employee_id: str,
+    chat_id: int,
+    message_id: int,
+    direction: str,
+    content: str,
+) -> None:
+    if direction not in {"input", "output"}:
+        raise ValueError("Chat history direction must be input or output.")
+    with connect() as connection:
+        connection.execute(
+            """
+            INSERT INTO employee_chat_history (
+                employee_id, chat_id, message_id, direction, content
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (employee_id.strip(), chat_id, message_id, direction, content),
+        )
+
+
+def get_logged_in_employee_id(telegram_user_id: int) -> str | None:
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT employee_id FROM sessions WHERE user_id = ?",
+            (telegram_user_id,),
+        ).fetchone()
+    return row["employee_id"] if row else None
+
+
+def get_employee_chat_history(
+    employee_id: str,
+    limit: int = 20,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    with connect() as connection:
+        return connection.execute(
+            """
+            SELECT direction, content, created_at
+            FROM employee_chat_history
+            WHERE employee_id = ? COLLATE NOCASE
+            ORDER BY history_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (employee_id.strip(), max(1, min(limit, 100)), max(0, offset)),
+        ).fetchall()
+
+
+def get_employee_chat_message_ids(employee_id: str, chat_id: int) -> list[int]:
+    with connect() as connection:
+        return [
+            row["message_id"]
+            for row in connection.execute(
+                """
+                SELECT DISTINCT message_id
+                FROM employee_chat_history
+                WHERE employee_id = ? COLLATE NOCASE AND chat_id = ?
+                ORDER BY message_id DESC
+                """,
+                (employee_id.strip(), chat_id),
+            )
+        ]
 
 
 def get_site(site_code: str) -> sqlite3.Row | None:

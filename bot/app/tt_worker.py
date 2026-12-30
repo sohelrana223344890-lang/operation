@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import sys
 from dataclasses import replace
 from datetime import datetime
@@ -14,12 +15,14 @@ from app.config import load_settings
 from app.database import (
     BANGLADESH_TIMEZONE,
     get_admin_notification_chats,
+    get_logged_in_employee_id,
     find_whatsapp_employee,
     get_user_language,
     ingest_tt_records,
     initialize_database,
     mark_metro_tt_completed,
     mark_tt_sending,
+    record_employee_chat_history,
     save_whatsapp_message,
     set_tt_recharge_employee,
     update_tt_from_activity,
@@ -79,11 +82,20 @@ async def _notify_admins(text: str, chat_ids: list[int], token: str) -> list[int
         for chat_id in chat_ids:
             try:
                 language = get_user_language(chat_id)
-                await bot.send_message(
+                notification_text = translate_text(text, language)
+                sent = await bot.send_message(
                     chat_id=chat_id,
-                    text=translate_text(text, language),
+                    text=notification_text,
                     reply_markup=translate_markup(keyboard(), language),
                 )
+                try:
+                    employee_id = get_logged_in_employee_id(chat_id)
+                    if employee_id:
+                        record_employee_chat_history(
+                            employee_id, chat_id, sent.message_id, "output", notification_text
+                        )
+                except sqlite3.Error:
+                    logger.exception("Could not store employee TT notification history.")
             except TelegramAPIError:
                 logger.exception("Telegram Admin notification failed for a chat.")
                 failed_chat_ids.append(chat_id)

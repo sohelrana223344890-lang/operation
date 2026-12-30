@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import threading
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -18,6 +20,7 @@ HEADERS = {
 CELL_CODE = re.compile(r"CTG[\s_\-]*([A-Z]{0,3})[\s_\-]*(\d{1,5})", re.I)
 QUERY = re.compile(
     r"(?<![A-Z0-9])(?:CTG[ \t_\-]*)?(?:([A-Z]{1,2})[ \t_\-]*)?(\d{1,5})(?![A-Z0-9])", re.I)
+VARIANT_CODE = re.compile(r"_[XYZ](?=[\s_-]*\d)", re.I)
 _lock = threading.RLock()
 _cache: tuple | None = None
 
@@ -48,13 +51,18 @@ def show(value) -> str:
     return str(value).strip()
 
 
+def _cell_text(value) -> str:
+    return "" if value is None else str(value)
+
+
 def _show_board(value, number_format: str) -> str:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         decimal_format = number_format.split(";", 1)[0].partition(".")[2]
         placeholders = re.match(r"[0#?]+", decimal_format)
         if placeholders:
             return f"{value:.{len(placeholders.group())}f}"
-    return show(value)
+        return str(value)
+    return _cell_text(value)
 
 
 def compact(value: str) -> str:
@@ -71,6 +79,52 @@ def _float(value):
 def _columns(sheet) -> dict:
     found = {_norm(c.value): c.column for c in sheet[1] if c.value is not None}
     return {key: found[_norm(title)] for key, title in HEADERS.items() if _norm(title) in found}
+
+
+def _raw_cell_texts(path: Path, sheet_name: str, columns: set[int]) -> dict[tuple[int, int], str]:
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    relationship_namespace = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    with zipfile.ZipFile(path) as archive:
+        workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+        relationships = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+        targets = {item.attrib["Id"]: item.attrib["Target"] for item in relationships}
+        sheet = next(
+            item for item in workbook.findall(f".//{{{namespace}}}sheet")
+            if item.attrib["name"] == sheet_name
+        )
+        target = targets[sheet.attrib[f"{{{relationship_namespace}}}id"]]
+        worksheet_path = target.lstrip("/") if target.startswith("/") else f"xl/{target}"
+        shared_strings = []
+        if "xl/sharedStrings.xml" in archive.namelist():
+            strings = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+            shared_strings = [
+                "".join(node.text or "" for node in item.iter(f"{{{namespace}}}t"))
+                for item in strings.findall(f"{{{namespace}}}si")
+            ]
+        worksheet = ET.fromstring(archive.read(worksheet_path))
+        result = {}
+        for row in worksheet.findall(f".//{{{namespace}}}sheetData/{{{namespace}}}row"):
+            row_number = int(row.attrib["r"])
+            for cell in row.findall(f"{{{namespace}}}c"):
+                reference = cell.attrib["r"]
+                column_letters = re.match(r"[A-Z]+", reference).group()
+                column_number = 0
+                for letter in column_letters:
+                    column_number = column_number * 26 + ord(letter) - ord("A") + 1
+                if column_number not in columns:
+                    continue
+                cell_type = cell.attrib.get("t")
+                if cell_type == "inlineStr":
+                    value = "".join(
+                        node.text or "" for node in cell.iter(f"{{{namespace}}}t")
+                    )
+                else:
+                    value_node = cell.find(f"{{{namespace}}}v")
+                    value = value_node.text if value_node is not None else ""
+                    if cell_type == "s" and value:
+                        value = shared_strings[int(value)]
+                result[(row_number, column_number)] = value
+        return result
 
 
 def _main_sheet(book):
@@ -90,6 +144,7 @@ def rows() -> list[dict]:
             return _cache[1]
         book = load_workbook(path, data_only=True)
         sheet, cols = _main_sheet(book)
+        raw_coordinates = _raw_cell_texts(path, sheet.title, {cols["lat"], cols["lon"]})
         result = []
         for number in range(2, sheet.max_row + 1):
             raw = {k: sheet.cell(number, c).value for k, c in cols.items()}
@@ -102,9 +157,13 @@ def rows() -> list[dict]:
                 keys = [("", int(code))]
             result.append({
                 "row": number, "code": code, "keys": keys,
+                "code_text": _cell_text(raw.get("code")),
                 **{k: show(raw.get(k)) for k in ("profile", "address", "name", "thana")},
+                "profile_text": _cell_text(raw.get("profile")),
                 "board": _show_board(raw.get("board"), board_cell.number_format),
                 "lat": _float(raw.get("lat")), "lon": _float(raw.get("lon")),
+                "lat_text": raw_coordinates.get((number, cols["lat"]), ""),
+                "lon_text": raw_coordinates.get((number, cols["lon"]), ""),
             })
         book.close()
         _cache = (stamp, result)
@@ -126,15 +185,23 @@ def parse_queries(text: str) -> list[str]:
 
 def search(query: str) -> list[dict]:
     data = rows()
-    exact_text = [r for r in data if compact(r["code"]) == compact(query)]
+    exact_text = [r for r in data if r["code"].casefold() == query.strip().casefold()]
     match = QUERY.search(query)
     if not match or (exact_text and not CELL_CODE.search(exact_text[0]["code"])):
-        return exact_text
+        return exact_text or [
+            r for r in data
+            if not CELL_CODE.search(r["code"]) and compact(r["code"]) == compact(query)
+        ]
     letter, number = (match.group(1) or "").upper(), int(match.group(2))
     same = [r for r in data if any(n == number for _, n in r["keys"])]
     if letter:
-        exact = [r for r in same if (letter, number) in r["keys"]]
-        return exact or same
+        if letter in {"X", "Y", "Z"} and VARIANT_CODE.search(query):
+            return [
+                r for r in same
+                if any(n == number and (not code_letter or code_letter in {"X", "Y", "Z"})
+                       for code_letter, n in r["keys"])
+            ]
+        return [r for r in same if (letter, number) in r["keys"]]
     return same
 
 
@@ -145,20 +212,13 @@ def find_table(text: str) -> str:
 
     result_rows = []
     for query in queries:
-        for row in search(query):
-            match = CELL_CODE.search(row["code"])
-            code = f"CTG{match.group(2)}" if match else row["code"]
-            profile = row["profile"].replace("\r", " ").replace("\n", " ")
-            board = row["board"].replace("\r", " ").replace("\n", " ")
-            latlong = (
-                f"{row['lat']:g}, {row['lon']:g}"
-                if row["lat"] is not None and row["lon"] is not None
-                else ""
-            )
-            result_rows.append((code, profile, board, latlong))
-
-    if not result_rows:
-        return "No matching sites were found."
+        matches = search(query)
+        if not matches:
+            result_rows.append((query, "Not Found", "Not Found", "Not Found"))
+            continue
+        for row in matches:
+            latlong = f"{row['lat_text']}, {row['lon_text']}" if row["lat_text"] and row["lon_text"] else ""
+            result_rows.append((row["code_text"], row["profile_text"], row["board"], latlong))
 
     header = ("Site Code", "Key Profile", "Board Location", "LatLong")
     widths = [

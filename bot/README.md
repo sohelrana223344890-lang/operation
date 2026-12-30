@@ -77,7 +77,18 @@ lookup returns the available address, coordinates, Google Maps link, and
 office; key lookup returns matching key records and their source sheet.
 `/find CTG_X0518 0748` returns all matching records together in a four-column
 table: Site Code, Key Profile, Board Location, and LatLong. Variant suffixes
-such as `_X`, `_Y`, and `_Z` are omitted from the displayed site code.
+such as `_X`, `_Y`, and `_Z` are normalized only while searching; displayed
+values come from the matching Excel row.
+At the Employee ID prompt, `/new` starts a restricted guest session. Guest
+sessions can use only **📍 সাইট সার্চ** and **Logout**; key search, history, and
+admin features remain unavailable.
+
+Private-chat text inputs and bot replies are saved separately by the logged-in
+Employee ID. Use `/history [page]` or **🧾 History** to view only that Employee
+ID's history. Password entries are never recorded. Logout attempts to remove
+that Employee ID's tracked messages from the current Telegram chat; Telegram
+only permits deletion for the last 48 hours, so older messages and messages
+sent before history tracking was enabled may remain visible in chat.
 
 Master Admin can change the three configured passwords, upload a site/key
 workbook, add/deactivate employees, set the office coordinates, and add/edit

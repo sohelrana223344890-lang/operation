@@ -10,7 +10,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from io import BytesIO, StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from aiogram.methods import SendMessage
 from aiogram.types import Chat, Message
@@ -47,7 +47,7 @@ from app.main import (
     haversine_km,
     extract_site_queries,
 )
-from app.operation import admin_menu
+from app.operation import EmployeeHistoryMiddleware, admin_menu, new_user_menu
 from app.tt_parser import format_tt_notification, parse_tt_message
 from app.tt_reporting import generate_tt_export
 
@@ -143,24 +143,124 @@ class BotFeatureTests(unittest.TestCase):
         sheet = workbook.active
         sheet.append(list(sitebook.HEADERS.values()))
         sheet.append(["CTG_X0518", "Abloy_116+76 CSY", "2.2", 22.35, 91.78, "", "", ""])
+        sheet.append(["CTG_Y0518", "Second profile [A-2]", "1.10", 22.35123456789, 91.78123456789, "", "", ""])
         sheet.append(["CTG_Y0748", "Outdoor Cabinet key + 81 CUF", "1.7", 22.36, 91.79, "", "", ""])
         sheet.append(["CTG_Z0330", "Abloy_212+SAIF 10", 1.1, 22.37, 91.8, "", "", ""])
-        sheet["C4"].number_format = "0.00"
+        sheet["C5"].number_format = "0.00"
+        sheet.append(["CTG_A0991", "Other letter", "3.4", 22.4, 91.9, "", "", ""])
         workbook.save(workbook_path)
         workbook.close()
 
         with patch.object(sitebook, "workbook_path", return_value=workbook_path):
             sitebook._cache = None
             result = sitebook.find_table("ctg_x0518 0748 0330")
+            missing = sitebook.find_table("CTG_B0991")
 
         self.assertEqual(result.count("Site Code"), 1)
-        self.assertIn("CTG0518", result)
-        self.assertIn("CTG0748", result)
-        self.assertNotIn("CTG_X0518", result)
+        self.assertIn("CTG_X0518", result)
+        self.assertIn("CTG_Y0518", result)
+        self.assertIn("CTG_Y0748", result)
+        self.assertNotIn("CTG0518", result)
         self.assertIn("Abloy_116+76 CSY", result)
+        self.assertIn("Second profile [A-2]", result)
         self.assertIn("1.7", result)
         self.assertIn("1.10", result)
         self.assertEqual(result.count("22.35, 91.78"), 1)
+
+        self.assertIn("CTG_B0991", missing)
+        self.assertIn("Not Found", missing)
+        self.assertNotIn("Other letter", missing)
+
+    def test_find_table_returns_exact_requested_seed_rows(self) -> None:
+        with patch.object(sitebook, "workbook_path", return_value=sitebook.SEED):
+            sitebook._cache = None
+            result = sitebook.find_table("CTG345 CTG0351 CTG0907 CTG355")
+
+        rows = [
+            tuple(cell.strip() for cell in line.split(" | "))
+            for line in result.splitlines()[2:]
+        ]
+        self.assertEqual(
+            rows,
+            [
+                ("CTG0345", "AT Key Collect from Airtel Office", "", "22.46141, 91.96637"),
+                ("CTG_X0351", "Abloy_212+21 GOL", "1.9", "22.36614, 91.82559999999999"),
+                (
+                    "CTG_X0907",
+                    "Abloy-212,CN , ,78604,15 BJZ(LOCK) KIKO",
+                    "1.4",
+                    "22.81355, 91.71930999999999",
+                ),
+                ("CTG_B0355", "54 GEM+APM30", "2.3", "22.33611, 91.83136"),
+            ],
+        )
+
+    def test_employee_chat_history_is_scoped_to_employee_id(self) -> None:
+        database.record_employee_chat_history("EMP001", 12345, 10, "input", "CTG345")
+        database.record_employee_chat_history("EMP001", 12345, 11, "output", "site result")
+        database.record_employee_chat_history("EMP002", 12345, 12, "input", "CTG999")
+        with database.connect() as connection:
+            connection.execute(
+                "INSERT INTO sessions (user_id, employee_id, roles) VALUES (?,?,?)",
+                (12345, "EMP002", "employee"),
+            )
+
+        first_employee = database.get_employee_chat_history("EMP001")
+        second_employee = database.get_employee_chat_history("EMP002")
+
+        self.assertEqual(database.get_logged_in_employee_id(12345), "EMP002")
+        self.assertEqual(
+            [(row["direction"], row["content"]) for row in reversed(first_employee)],
+            [("input", "CTG345"), ("output", "site result")],
+        )
+        self.assertEqual(
+            [(row["direction"], row["content"]) for row in second_employee],
+            [("input", "CTG999")],
+        )
+        self.assertEqual(
+            database.get_employee_chat_message_ids("EMP001", 12345),
+            [11, 10],
+        )
+        self.assertEqual(
+            database.get_employee_chat_message_ids("EMP002", 12345),
+            [12],
+        )
+
+    def test_employee_input_middleware_records_only_authenticated_employee_input(self) -> None:
+        message = Message(
+            message_id=21,
+            date=datetime.now(timezone.utc),
+            chat=Chat(id=12345, type="private"),
+            from_user={"id": 12345, "is_bot": False, "first_name": "Employee"},
+            text="CTG345",
+        )
+        state = AsyncMock()
+        state.get_state.return_value = "Op:site"
+
+        async def handler(_event, _data):
+            return None
+
+        asyncio.run(
+            EmployeeHistoryMiddleware({12345: "EMP001"})(
+                handler, message, {"state": state}
+            )
+        )
+
+        state.get_state.return_value = "Op:password"
+        message = message.model_copy(
+            update={"message_id": 22, "text": "password value"}
+        )
+        asyncio.run(
+            EmployeeHistoryMiddleware({12345: "EMP001"})(
+                handler, message, {"state": state}
+            )
+        )
+
+        records = database.get_employee_chat_history("EMP001")
+        self.assertEqual(
+            [(row["direction"], row["content"]) for row in records],
+            [("input", "CTG345")],
+        )
 
     def test_ai_response_prompt_uses_selected_language(self) -> None:
         response = (
@@ -195,6 +295,10 @@ class BotFeatureTests(unittest.TestCase):
 
     def test_home_menus_move_attendance_database_and_keys_into_submenus(self) -> None:
         home_labels = [button.text for row in admin_menu().keyboard for button in row]
+        new_user_labels = [
+            button.text for row in new_user_menu().keyboard for button in row
+            if button.text not in {"⬅️ Back", "🏠 Home"}
+        ]
         employee_labels = [
             button.text for row in employee_admin_keyboard().keyboard for button in row
         ]
@@ -214,6 +318,7 @@ class BotFeatureTests(unittest.TestCase):
         self.assertNotIn("🗝 চাবি", home_labels)
         self.assertNotIn("📋 Attendance", home_labels)
         self.assertNotIn("📥 Site Database ডাউনলোড", home_labels)
+        self.assertEqual(new_user_labels, ["📍 সাইট সার্চ", "🚪 Logout"])
         self.assertIn("📋 Attendance", employee_labels)
         self.assertIn("🗝 Keys", on_call_labels)
         self.assertIn("📋 TT Tracker", on_call_labels)
@@ -410,6 +515,27 @@ class BotFeatureTests(unittest.TestCase):
         self.assertIsInstance(calls[1], SendMessage)
         self.assertEqual(calls[0].text, "ℹ️ প্রথম Screen")
         self.assertEqual(calls[1].text, "ℹ️ পরের Screen")
+
+    def test_bot_output_history_uses_authenticated_employee_id(self) -> None:
+        middleware = BotMessageMiddleware({67890: "EMP001"})
+
+        async def make_request(_bot, method):
+            return Message(
+                message_id=15,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=67890, type="private"),
+                text=method.text,
+            )
+
+        asyncio.run(
+            middleware(make_request, None, SendMessage(chat_id=67890, text="Site result"))
+        )
+
+        records = database.get_employee_chat_history("EMP001")
+        self.assertEqual(
+            [(row["direction"], row["content"]) for row in records],
+            [("output", "ℹ️ Site result")],
+        )
 
     def test_english_language_translates_replies_and_buttons(self) -> None:
         database.set_user_language(12345, "en")
