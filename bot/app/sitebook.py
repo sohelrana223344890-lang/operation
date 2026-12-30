@@ -243,33 +243,88 @@ def find_table(text: str) -> str:
     return "\n".join(lines)
 
 
-def _table_font(size: int, bold: bool = False):
-    font_paths = (
+def _table_fonts(size: int, bold: bool = False) -> dict[str, ImageFont.FreeTypeFont]:
+    latin_paths = (
         (
-            "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         )
         if bold
         else (
-            "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         )
     )
-    for font_path in font_paths:
-        if Path(font_path).is_file():
-            return ImageFont.truetype(font_path, size)
-    raise FileNotFoundError("Table image font is unavailable.")
+    bengali_paths = (
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansBengaliUI-Bold.ttf",
+        )
+        if bold
+        else (
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansBengaliUI-Regular.ttf",
+        )
+    )
+
+    def load_font(paths):
+        for font_path in paths:
+            if Path(font_path).is_file():
+                return ImageFont.truetype(font_path, size)
+        return None
+
+    latin_font = load_font(latin_paths)
+    if latin_font is None:
+        raise FileNotFoundError("Latin table image font is unavailable.")
+    return {
+        "latin": latin_font,
+        "bengali": load_font(bengali_paths) or latin_font,
+    }
 
 
-def _wrap_cell(value: str, font, draw: ImageDraw.ImageDraw, width: int) -> list[str]:
+def _font_runs(value: str, fonts: dict[str, ImageFont.FreeTypeFont]):
+    current_script = None
+    current_text = []
+    for character in value:
+        script = "bengali" if "\u0980" <= character <= "\u09ff" else "latin"
+        if current_script is not None and script != current_script:
+            yield current_script, "".join(current_text)
+            current_text = []
+        current_script = script
+        current_text.append(character)
+    if current_text:
+        yield current_script, "".join(current_text)
+
+
+def _text_width(value: str, fonts, draw: ImageDraw.ImageDraw) -> float:
+    return sum(
+        draw.textlength(text, font=fonts[script])
+        for script, text in _font_runs(value, fonts)
+    )
+
+
+def _draw_table_text(draw, position, value, fonts, fill):
+    x, y = position
+    for script, text in _font_runs(value, fonts):
+        font = fonts[script]
+        draw.text((x, y), text, font=font, fill=fill)
+        x += draw.textlength(text, font=font)
+
+
+def _wrap_cell(
+    value: str,
+    fonts: dict[str, ImageFont.FreeTypeFont],
+    draw: ImageDraw.ImageDraw,
+    width: int,
+) -> list[str]:
     lines = []
     for paragraph in value.splitlines() or [""]:
         remaining = paragraph
-        while draw.textlength(remaining, font=font) > width:
+        while _text_width(remaining, fonts, draw) > width:
             line = ""
             split_at = 0
             for index, character in enumerate(remaining, start=1):
-                if draw.textlength(remaining[:index], font=font) > width:
+                if _text_width(remaining[:index], fonts, draw) > width:
                     break
                 line = remaining[:index]
                 if character.isspace():
@@ -290,8 +345,8 @@ def _render_table_image(rows: list[tuple[str, ...]]) -> bytes:
     column_widths = (150, 390, 200)
     image_width = sum(column_widths) + 32
     font_size = 18
-    regular_font = _table_font(font_size)
-    bold_font = _table_font(font_size, bold=True)
+    regular_fonts = _table_fonts(font_size)
+    bold_fonts = _table_fonts(font_size, bold=True)
     padding_x, padding_y = 12, 10
     line_height = 27
 
@@ -299,13 +354,13 @@ def _render_table_image(rows: list[tuple[str, ...]]) -> bytes:
     sizing_draw = ImageDraw.Draw(sizing_image)
     wrapped_rows = [
         [
-            _wrap_cell(value, regular_font, sizing_draw, width - padding_x * 2)
+            _wrap_cell(value, regular_fonts, sizing_draw, width - padding_x * 2)
             for value, width in zip(row, column_widths)
         ]
         for row in rows
     ]
     header_lines = [
-        _wrap_cell(value, bold_font, sizing_draw, width - padding_x * 2)
+        _wrap_cell(value, bold_fonts, sizing_draw, width - padding_x * 2)
         for value, width in zip(TABLE_HEADER, column_widths)
     ]
     header_height = max(map(len, header_lines)) * line_height + padding_y * 2
@@ -324,10 +379,11 @@ def _render_table_image(rows: list[tuple[str, ...]]) -> bytes:
     draw.rectangle((16, y, image_width - 16, y + header_height), fill="#217346")
     for index, lines in enumerate(header_lines):
         for line_index, line in enumerate(lines):
-            draw.text(
+            _draw_table_text(
+                draw,
                 (x_positions[index] + padding_x, y + padding_y + line_index * line_height),
                 line,
-                font=bold_font,
+                bold_fonts,
                 fill="white",
             )
     y += header_height
@@ -339,15 +395,16 @@ def _render_table_image(rows: list[tuple[str, ...]]) -> bytes:
             fill="#f1f6f2" if row_index % 2 == 0 else "white",
         )
         for column_index, lines in enumerate(cells):
-            font = bold_font if column_index == 0 else regular_font
+            fonts = bold_fonts if column_index == 0 else regular_fonts
             for line_index, line in enumerate(lines):
-                draw.text(
+                _draw_table_text(
+                    draw,
                     (
                         x_positions[column_index] + padding_x,
                         y + padding_y + line_index * line_height,
                     ),
                     line,
-                    font=font,
+                    fonts,
                     fill="#202820",
                 )
         y += row_height
