@@ -1,0 +1,21 @@
+.git
+.github
+.venv
+**/.venv
+**/__pycache__
+**/.env
+**/*.xlsx
+**/*.xls
+**/*.xlsm
+**/*.xlsb
+**/node_modules
+**/.session
+android
+bot/data
+logs
+runtime
+!ON AIR SITES DETAILS _250630.xlsx
+!TT Traker .xlsx
+START.bat
+STOP.bat
+!bot/data_seed/site_database.xlsx

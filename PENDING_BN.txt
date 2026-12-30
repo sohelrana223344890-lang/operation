@@ -1,0 +1,56 @@
+OPERATION বট — বাকি কাজ (৩০-১২-২০২৬)
+
+===== এই আপডেটে যা হইছে =====
+- সাইট delete বাটন: Master Admin -> সাইট কোড পরিচালনা -> 🗑 সাইট delete। আগে নিশ্চিত করতে বলে, backup থাকে।
+- Moving-এ রাস্তা ধইরা দূরত্ব/ETA (OSRM, ট্রাফিক ছাড়া)। না পাইলে আগের সরলরেখার হিসাব।
+  খেয়াল: কর্মী ও সাইটের Lat-Long বাইরের server (router.project-osrm.org)-এ যায়।
+  বন্ধ করতে Render-এ OSRM_URL=off দিবেন।
+- পুরনো ৩৯টা টেস্ট চালাইছি: সব pass।
+- reply-তে শুধু "work done / moving / site in" লিখলেও সাইট ধরা পড়বে, যদি যে মেসেজের reply সেটাতে ঠিক একটা সাইট কোড থাকে।
+  একাধিক কোড থাকলে ধরা হয় না। reply থেইকা নতুন TT ধরা হয় না।
+  ফাইল: whatsapp_bridge/src/listener.js, bot/app/events.py, bot/tests/test_reply_tracking.py
+
+===== পরের আপডেট (৩০-১২-২০২৬): Android ঠিক করা =====
+- MainActivity.kt-এর ভুল import মুছছি (এটার জন্য APK build fail করত)।
+- পুরনো Android-এ reboot-এর পর চালু হওয়ার কোড (BootReceiver) নিরাপদ করছি।
+- Server URL-এর শেষে / না থাকলে অ্যাপ নিজে যোগ করবে।
+- GitHub secret OPERATION_API_BASE_URL না থাকলে বা https না হলে APK build থামবে, ভুল APK বানাবে না।
+- Excel-এর সমস্যাওয়ালা সারির তালিকা আলাদা ফাইলে দিছি: site_data_fix_list.xlsx
+- টেস্ট: delete/ETA আর reply টেস্ট (৪টা) pass। বাকি test_bot_features এইবার চালানো যায় নাই
+  (aiogram ইনস্টল ছিল না)। Python কোড এইবার বদলাই নাই।
+- Android build এইখানে চালানো যায় নাই (Android SDK নাই)। GitHub Actions-এ যাচাই করবেন।
+
+===== ৯ ধাপের তালিকার সাথে মিলানোর পরের ঠিক করা =====
+- "WhatsApp বন্ধ" চাপলে আবার নিজে চালু হইয়া যাইত; ঠিক করছি।
+- ID ও পাসওয়ার্ড চাওয়ার স্ক্রিনে Back/Home বাটন দিছি।
+- মেসেজে CTG ছাড়া 0074 বা X0077 লিখলেও ট্র্যাক হয় (কাজের শব্দ থাকতে হবে, কোড Excel-এ থাকতে হবে)।
+  সামনে 0 বা অক্ষর ছাড়া সংখ্যা (যেমন 1030) ধরা হয় না, ভুল ধরা এড়াতে।
+- Monitor-এর তালিকায় কে যাচ্ছেন দেখায়; Moving-এ চার্জ না থাকলে "None%" আর আসবে না।
+- RENDER.md-তে GEMINI_MODEL ও OSRM_URL যোগ করছি।
+
+===== Master update (৩০-১২-২০২৬) =====
+- ১৮ জন Employee ID বসানো: bot/data_seed/employees.csv (বট চালু হইলে নিজে যোগ হয়)।
+  নতুন লোক এই ফাইলে বা বটের Employee যোগ দিয়া দিবেন। বাদ দেওয়া ID আবার ফেরত আসে না।
+- WhatsApp নাম হুবহু মিললে ওই প্রোফাইলেই ছবি/মোবাইল যুক্ত হবে; না মিললে ফোন নম্বর ID দিয়া আলাদা প্রোফাইল হতে পারে।
+- 🤖 AI Chat (শুধু Admin): বাটন বা /ai। সাইট, চাবি, TT, মুভমেন্ট, status।
+  Gemini-তে চাবির নম্বর/মোবাইল যায় না; তবে ঠিকানা, TT সময়, কর্মীর নাম-চার্জ যায়।
+
+===== বাকি: আপনার করা লাগবে (আসল account/device দরকার) =====
+[ ] ১. কোড Private GitHub repo-তে push, তারপর Render-এ deploy (RENDER.md), /health এ OK দেখা।
+     পুরনো "operation" worker service থাকলে আগে suspend/delete করা।
+[ ] ২. Render-এর environment variable বসানো: BOT_TOKEN, ADMIN_EMPLOYEE_IDS, ৩টা পাসওয়ার্ড (Admin, Employee, Master), গ্রুপের নাম/ID (GROUP_...),
+     SLA_HOURS, GEMINI_API_KEY (RENDER.md দেখেন)।
+[ ] ৩. Telegram-এ লগইন, সার্চ, চাবি, যোগ/এডিট/ডাউনলোড পরীক্ষা।
+[ ] ৪. WhatsApp QR স্ক্যান, কানেক্ট/ডিসকানেক্ট মেসেজ পরীক্ষা।
+[ ] ৫. Daily Activity গ্রুপ থেইকা প্রোফাইল আসে কিনা দেখা।
+[ ] ৬. Metro গ্রুপে TT down -> team moving -> reply "work done" পাঠাইয়া Monitor, Moving, Tracking Excel দেখা।
+[ ] ৭. Gemini আসল API key দিয়া যাচাই।
+[ ] ৭ক. Telegram-এ সাইট delete আর Moving-এর রাস্তার ETA পরীক্ষা।
+[ ] ৮. GitHub secret OPERATION_API_BASE_URL বসানো (Render-এর https link, শেষে / সহ), তারপর GitHub Actions দিয়া APK বানানো (compile এখনো যাচাই হয় নাই), ফোনে ইনস্টল কইরা ডিউটি tracking পরীক্ষা।
+     error আসলে log পাঠাইবেন।
+
+===== বাকি: আপনার Excel ডাটা ঠিক করা =====
+[ ] ৭টা সারিতে সাইট কোড ফাঁকা।
+[ ] অনেক সারিতে LAT/LONG নাই (ম্যাপ বাটন আসবে না)।
+[ ] ডুপ্লিকেট ও অস্বাভাবিক কোড (যেমন CTGO753), বোর্ড কলামে "All Works Is Stop" ধরনের লেখা।
+[ ] "জায়গার নাম" (SITE NAME) কলাম নাই।

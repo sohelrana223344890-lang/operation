@@ -1,0 +1,12 @@
+.env
+*.xlsx
+*.xls
+*.xlsm
+*.xlsb
+android/app/build/
+android/.gradle/
+whatsapp_bridge/.session/
+whatsapp_bridge/node_modules/
+logs/
+runtime/
+!bot/data_seed/site_database.xlsx

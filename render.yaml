@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: operation
+    runtime: docker
+    plan: starter
+    numInstances: 1
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    disk:
+      name: operation-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - {key: BOT_TOKEN, sync: false}
+      - {key: ADMIN_EMPLOYEE_IDS, sync: false}
+      - {key: ADMIN_PASSWORD, sync: false}
+      - {key: EMPLOYEE_PASSWORD, sync: false}
+      - {key: MASTER_ADMIN_PASSWORD, sync: false}
+      - {key: GEMINI_API_KEY, sync: false}
+      - {key: GEMINI_MODEL, value: gemini-2.5-flash-lite}
+      - {key: GROUP_GPI_METRO_OPERATION, sync: false}
+      - {key: GROUP_GPI_BL_OPS_CTG, sync: false}
+      - {key: GROUP_DAILY_ACTIVITIES, sync: false}
+      - {key: GROUP_EM_TOKEN_POIN, sync: false}
+      - {key: SLA_HOURS, sync: false}
+      - {key: DATABASE_PATH, value: /var/data/operation.db}
+      - {key: WHATSAPP_SESSION_DIR, value: /var/data/whatsapp-session}
+      - {key: PYTHON_EXECUTABLE, value: /opt/venv/bin/python}
