@@ -7,9 +7,11 @@ import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 
 from openpyxl import load_workbook
+from PIL import Image, ImageDraw, ImageFont
 
 BOT_DIR = Path(__file__).resolve().parents[1]
 SEED = BOT_DIR / "data_seed" / "site_database.xlsx"
@@ -21,6 +23,7 @@ CELL_CODE = re.compile(r"CTG[\s_\-]*([A-Z]{0,3})[\s_\-]*(\d{1,5})", re.I)
 QUERY = re.compile(
     r"(?<![A-Z0-9])(?:CTG[ \t_\-]*)?(?:([A-Z]{1,2})[ \t_\-]*)?(\d{1,5})(?![A-Z0-9])", re.I)
 VARIANT_CODE = re.compile(r"_[XYZ](?=[\s_-]*\d)", re.I)
+TABLE_HEADER = ("Site Code", "Key Profile", "Board Location")
 _lock = threading.RLock()
 _cache: tuple | None = None
 
@@ -205,33 +208,165 @@ def search(query: str) -> list[dict]:
     return same
 
 
-def find_table(text: str) -> str:
+def _find_table_rows(text: str) -> list[tuple[str, ...]]:
     queries = parse_queries(text)
     if not queries:
-        return "Enter one or more site codes, e.g. /find CTG0518 0748."
+        return []
 
     result_rows = []
     for query in queries:
         matches = search(query)
         if not matches:
-            result_rows.append((query, "Not Found", "Not Found", "Not Found"))
+            result_rows.append((query, "Not Found", "Not Found"))
             continue
         for row in matches:
-            latlong = f"{row['lat_text']}, {row['lon_text']}" if row["lat_text"] and row["lon_text"] else ""
-            result_rows.append((row["code_text"], row["profile_text"], row["board"], latlong))
+            result_rows.append((row["code_text"], row["profile_text"], row["board"]))
+    return result_rows
 
-    header = ("Site Code", "Key Profile", "Board Location", "LatLong")
+
+def find_table(text: str) -> str:
+    result_rows = _find_table_rows(text)
+    if not result_rows:
+        return "Enter one or more site codes, e.g. /find CTG0518 0748."
     widths = [
-        max(len(header[index]), *(len(row[index]) for row in result_rows))
-        for index in range(len(header))
+        max(len(TABLE_HEADER[index]), *(len(row[index]) for row in result_rows))
+        for index in range(len(TABLE_HEADER))
     ]
-    lines = [" | ".join(value.ljust(widths[index]) for index, value in enumerate(header))]
+    lines = [
+        " | ".join(value.ljust(widths[index]) for index, value in enumerate(TABLE_HEADER))
+    ]
     lines.append("-+-".join("-" * width for width in widths))
     lines.extend(
         " | ".join(value.ljust(widths[index]) for index, value in enumerate(row))
         for row in result_rows
     )
     return "\n".join(lines)
+
+
+def _table_font(size: int, bold: bool = False):
+    font_paths = (
+        (
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        )
+        if bold
+        else (
+            "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        )
+    )
+    for font_path in font_paths:
+        if Path(font_path).is_file():
+            return ImageFont.truetype(font_path, size)
+    raise FileNotFoundError("Table image font is unavailable.")
+
+
+def _wrap_cell(value: str, font, draw: ImageDraw.ImageDraw, width: int) -> list[str]:
+    lines = []
+    for paragraph in value.splitlines() or [""]:
+        remaining = paragraph
+        while draw.textlength(remaining, font=font) > width:
+            line = ""
+            split_at = 0
+            for index, character in enumerate(remaining, start=1):
+                if draw.textlength(remaining[:index], font=font) > width:
+                    break
+                line = remaining[:index]
+                if character.isspace():
+                    split_at = index
+            if not line:
+                line = remaining[0]
+            if split_at:
+                lines.append(remaining[:split_at])
+                remaining = remaining[split_at:]
+            else:
+                lines.append(line)
+                remaining = remaining[len(line):]
+        lines.append(remaining)
+    return lines
+
+
+def _render_table_image(rows: list[tuple[str, ...]]) -> bytes:
+    column_widths = (150, 390, 200)
+    image_width = sum(column_widths) + 32
+    font_size = 18
+    regular_font = _table_font(font_size)
+    bold_font = _table_font(font_size, bold=True)
+    padding_x, padding_y = 12, 10
+    line_height = 27
+
+    sizing_image = Image.new("RGB", (image_width, 1), "white")
+    sizing_draw = ImageDraw.Draw(sizing_image)
+    wrapped_rows = [
+        [
+            _wrap_cell(value, regular_font, sizing_draw, width - padding_x * 2)
+            for value, width in zip(row, column_widths)
+        ]
+        for row in rows
+    ]
+    header_lines = [
+        _wrap_cell(value, bold_font, sizing_draw, width - padding_x * 2)
+        for value, width in zip(TABLE_HEADER, column_widths)
+    ]
+    header_height = max(map(len, header_lines)) * line_height + padding_y * 2
+    row_heights = [
+        max(map(len, cells)) * line_height + padding_y * 2
+        for cells in wrapped_rows
+    ]
+    image_height = header_height + sum(row_heights) + 2
+    image = Image.new("RGB", (image_width, image_height), "white")
+    draw = ImageDraw.Draw(image)
+
+    x_positions = [16]
+    for width in column_widths:
+        x_positions.append(x_positions[-1] + width)
+    y = 1
+    draw.rectangle((16, y, image_width - 16, y + header_height), fill="#217346")
+    for index, lines in enumerate(header_lines):
+        for line_index, line in enumerate(lines):
+            draw.text(
+                (x_positions[index] + padding_x, y + padding_y + line_index * line_height),
+                line,
+                font=bold_font,
+                fill="white",
+            )
+    y += header_height
+    draw.line((16, y, image_width - 16, y), fill="#9ab6a3", width=2)
+
+    for row_index, (cells, row_height) in enumerate(zip(wrapped_rows, row_heights)):
+        draw.rectangle(
+            (16, y, image_width - 16, y + row_height),
+            fill="#f1f6f2" if row_index % 2 == 0 else "white",
+        )
+        for column_index, lines in enumerate(cells):
+            font = bold_font if column_index == 0 else regular_font
+            for line_index, line in enumerate(lines):
+                draw.text(
+                    (
+                        x_positions[column_index] + padding_x,
+                        y + padding_y + line_index * line_height,
+                    ),
+                    line,
+                    font=font,
+                    fill="#202820",
+                )
+        y += row_height
+        draw.line((16, y, image_width - 16, y), fill="#c5d2c8", width=1)
+
+    for x in x_positions:
+        draw.line((x, 1, x, image_height - 1), fill="#c5d2c8", width=1)
+
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def find_table_images(text: str, rows_per_image: int = 25) -> list[bytes]:
+    result_rows = _find_table_rows(text)
+    return [
+        _render_table_image(result_rows[start:start + rows_per_image])
+        for start in range(0, len(result_rows), rows_per_image)
+    ]
 
 
 @functools.lru_cache(maxsize=1)

@@ -451,8 +451,16 @@ def register(dp, bot, settings, roles, stacks, cleanup, employee_ids) -> None:
                     await message.answer(body, reply_markup=markup)
 
     async def send_find_results(message, text):
-        body = await asyncio.to_thread(sitebook.find_table, text)
-        await message.answer(body)
+        images = await asyncio.to_thread(sitebook.find_table_images, text)
+        if not images:
+            body = await asyncio.to_thread(sitebook.find_table, text)
+            return await message.answer(body)
+        for index, image in enumerate(images, start=1):
+            caption = f"Site Search · {index}/{len(images)}" if len(images) > 1 else None
+            await message.answer_photo(
+                BufferedInputFile(image, filename=f"site-search-{index}.png"),
+                caption=caption,
+            )
 
     @on(pressed("📍 সাইট", "📍 সাইট সার্চ", commands=("site", "find")))
     async def site_button(message, state):

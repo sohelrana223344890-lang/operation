@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 from aiogram.methods import SendMessage
 from aiogram.types import Chat, Message
 from openpyxl import Workbook
+from PIL import Image
 from app import ai_chat, attendance_worker, config, database, employee_sync_worker, tt_worker
 from app import import_excel
 from app import sitebook
@@ -155,6 +156,7 @@ class BotFeatureTests(unittest.TestCase):
             sitebook._cache = None
             result = sitebook.find_table("ctg_x0518 0748 0330")
             missing = sitebook.find_table("CTG_B0991")
+            images = sitebook.find_table_images("ctg_x0518 0748 0330", rows_per_image=2)
 
         self.assertEqual(result.count("Site Code"), 1)
         self.assertIn("CTG_X0518", result)
@@ -165,11 +167,15 @@ class BotFeatureTests(unittest.TestCase):
         self.assertIn("Second profile [A-2]", result)
         self.assertIn("1.7", result)
         self.assertIn("1.10", result)
-        self.assertEqual(result.count("22.35, 91.78"), 1)
+        self.assertNotIn("LatLong", result)
 
         self.assertIn("CTG_B0991", missing)
         self.assertIn("Not Found", missing)
         self.assertNotIn("Other letter", missing)
+        self.assertEqual(len(images), 2)
+        with Image.open(BytesIO(images[0])) as preview:
+            self.assertEqual(preview.format, "PNG")
+            self.assertLessEqual(preview.width, 1200)
 
     def test_find_table_returns_exact_requested_seed_rows(self) -> None:
         with patch.object(sitebook, "workbook_path", return_value=sitebook.SEED):
@@ -183,15 +189,14 @@ class BotFeatureTests(unittest.TestCase):
         self.assertEqual(
             rows,
             [
-                ("CTG0345", "AT Key Collect from Airtel Office", "", "22.46141, 91.96637"),
-                ("CTG_X0351", "Abloy_212+21 GOL", "1.9", "22.36614, 91.82559999999999"),
+                ("CTG0345", "AT Key Collect from Airtel Office", ""),
+                ("CTG_X0351", "Abloy_212+21 GOL", "1.9"),
                 (
                     "CTG_X0907",
                     "Abloy-212,CN , ,78604,15 BJZ(LOCK) KIKO",
                     "1.4",
-                    "22.81355, 91.71930999999999",
                 ),
-                ("CTG_B0355", "54 GEM+APM30", "2.3", "22.33611, 91.83136"),
+                ("CTG_B0355", "54 GEM+APM30", "2.3"),
             ],
         )
 

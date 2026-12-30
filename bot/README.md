@@ -75,8 +75,8 @@ Bengali. In Telegram, choose **Admin**, enter the configured admin password,
 then choose **ON-CALL**. Use **📍 Sites** or **🗝 Keys** and enter a site code. Site
 lookup returns the available address, coordinates, Google Maps link, and
 office; key lookup returns matching key records and their source sheet.
-`/find CTG_X0518 0748` returns all matching records together in a four-column
-table: Site Code, Key Profile, Board Location, and LatLong. Variant suffixes
+`/find CTG_X0518 0748` sends all matching records as a spreadsheet-style image
+with the columns Site Code, Key Profile, and Board Location. Variant suffixes
 such as `_X`, `_Y`, and `_Z` are normalized only while searching; displayed
 values come from the matching Excel row.
 At the Employee ID prompt, `/new` starts a restricted guest session. Guest
